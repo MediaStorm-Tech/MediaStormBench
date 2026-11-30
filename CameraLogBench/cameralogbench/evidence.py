@@ -117,6 +117,7 @@ writes one runner-format record per curve item (model ``formula-baseline``, tier
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -557,27 +558,98 @@ def _physical_penalty(e: dict) -> float:
                  + t.get("reference_neutral", 0.0) + t.get("reference_chroma", 0.0), 4)
 
 
+def _pure_physical_penalty(e: dict) -> float:
+    """Physical violation penalty without the exposure prior or asymmetric clip-table bonus.
+
+    Only ARRI LogC3 and DJI D-Log have published per-EI clip tables in ``curves.py``, so
+    including ``clip_match`` creates an asymmetric advantage when other cameras clip near a
+    LogC3/D-Log EI code value. Dropping it yields an unbiased tie set across all candidates.
+    """
+    t = e["penalty_terms"]
+    return round(t["black"] + t["negative"] + t["imaginary"]
+                 + t.get("reference_neutral", 0.0) + t.get("reference_chroma", 0.0), 4)
+
+
 def _ruled_out(e: dict) -> bool:
     t = e["penalty_terms"]
     return (max(t["black"], t["negative"], t["imaginary"]) >= 1.0
             or max(t.get("reference_neutral", 0.0), t.get("reference_chroma", 0.0)) >= REF_RULE_OUT_TERM)
 
 
-def classical_prediction(cc: dict) -> dict:
-    ranked = sorted(CANDIDATES, key=lambda c: cc[c]["penalty"])
-    ruled = [c for c in CANDIDATES if _ruled_out(cc[c])]
-    phys = {c: _physical_penalty(cc[c]) for c in CANDIDATES}
-    ranked_phys = sorted(CANDIDATES, key=lambda c: phys[c])
+def transfer_family(curve_id: str) -> str:
+    """Canonical transfer-function family id for curves sharing an identical 1D OETF
+    (e.g. ``apple_log2`` -> ``apple_log``, ``fuji_flog2c`` -> ``fuji_flog2``).
+    """
+    spec = curves.CURVE_SPECS.get(curve_id)
+    if spec is None:
+        return curve_id
+    for cid, other in curves.CURVE_SPECS.items():
+        if other.encode is spec.encode:
+            return cid
+    return curve_id
+
+
+def identifiability_tier(n_feasible: int) -> str:
+    """Bucket a clip by how many verified official encodings survive physical screening."""
+    if n_feasible <= 0:
+        return "overconstrained"
+    if n_feasible == 1:
+        return "unique"
+    if n_feasible <= 3:
+        return "narrow"
+    return "ambiguous"
+
+
+def identifiability_summary(cc: dict, ruled_out: list[str], black: dict, hl: dict, *,
+                            exclude_unverified: bool = True) -> dict:
+    """Photometric identifiability summary derived from per-curve physical screening."""
+    ruled_set = set(ruled_out)
+    cands = list(cc)
+    if exclude_unverified:
+        verified = [c for c in cands if curves.CURVE_SPECS.get(c) and curves.CURVE_SPECS[c].confidence != "unverified"]
+    else:
+        verified = list(cands)
+    feasible_all = [c for c in cands if c not in ruled_set]
+    feasible = [c for c in verified if c not in ruled_set]
+    pure = {c: _pure_physical_penalty(cc[c]) for c in verified}
+    best_pure = min(pure.values()) if pure else 0.0
+    tied_pure = [c for c in verified if pure[c] == best_pure]
+    tf_families = list(dict.fromkeys(transfer_family(c) for c in feasible))
+    return {
+        "feasible_candidates": feasible,
+        "feasible_all": feasible_all,
+        "n_feasible": len(feasible),
+        "feasible_transfer_families": tf_families,
+        "n_feasible_transfer_families": len(tf_families),
+        "tied_best_pure_physical": tied_pure,
+        "n_tied_pure_physical": len(tied_pure),
+        "best_pure_physical_penalty": best_pure,
+        "tier": identifiability_tier(len(feasible)),
+        "has_true_black": bool(black.get("has_true_black")),
+        "has_highlight_plateau": hl.get("plateau_cv") is not None,
+    }
+
+
+def classical_prediction(cc: dict, extra_ruled_out: Optional[set[str]] = None) -> dict:
+    cands = list(cc)
+    ranked = sorted(cands, key=lambda c: cc[c]["penalty"])
+    extra = extra_ruled_out or set()
+    ruled = [c for c in cands if _ruled_out(cc[c]) or c in extra]
+    phys = {c: _physical_penalty(cc[c]) for c in cands}
+    ranked_phys = sorted(cands, key=lambda c: phys[c])
     best = phys[ranked_phys[0]]
-    uses_ref = any("reference_fit" in cc[c] for c in CANDIDATES)
+    pure = {c: _pure_physical_penalty(cc[c]) for c in cands}
+    best_pure = min(pure.values())
+    uses_ref = any("reference_fit" in cc[c] for c in cands)
     return {"ranked": ranked, "ruled_out": ruled,
             "ranked_physical": ranked_phys,
             "tied_best_physical": [c for c in ranked_phys if phys[c] == best],
+            "tied_best_pure_physical": [c for c in cands if pure[c] == best_pure],
             "uses_reference_patches": uses_ref,
             "note": "formula-based, no learning. ranked: penalty = black floor + negative decode + imaginary "
                     "colour + weak exposure-key prior - documented-clip bonus (+ reference-patch fits when "
                     "annotations are given, which replace the exposure prior). ranked_physical drops the "
-                    "exposure prior; its ties keep taxonomy order, see tied_best_physical"}
+                    "exposure prior; its ties keep taxonomy order, see tied_best_physical / tied_best_pure_physical"}
 
 
 # --------------------------------------------------------------------------- #
@@ -639,10 +711,398 @@ def compute_evidence(image_path: str, clip_id: str, batch_id: str = "", stem: st
         "expected_table": {c: curves.expected_table_row(c) for c in CANDIDATES},
         "curve_consistency": cc,
         "classical_prediction": pred,
+        "identifiability": identifiability_summary(cc, pred["ruled_out"], black, hl),
         **({"reference_patches": ref_patches} if ref_patches else {}),
         "warnings": warnings,
         "elapsed_s": round(time.time() - t0, 2),
     }
+
+
+def aggregate_clip_evidence(frame_evidences: list[dict], clip_id: str,
+                            frame_positions: Optional[list[str]] = None) -> dict:
+    """Pool physical evidence across multiple frames of one clip (e.g. ``k3``: p25/p50/p75).
+
+    Because all frames of a clip share one recording encoding, physical-impossibility checks
+    combine conservatively: a curve ruled out on *any* frame is ruled out for the clip, and
+    per-curve violation terms take the worst case (maximum) across frames. Exposure offset is
+    averaged across frames, and clip-level EI matches are unioned.
+    """
+    if not frame_evidences:
+        raise ValueError("frame_evidences must not be empty")
+    positions = list(frame_positions) if frame_positions else [f"f{i}" for i in range(len(frame_evidences))]
+    if len(frame_evidences) == 1:
+        ev = dict(frame_evidences[0])
+        ev.setdefault("identifiability", identifiability_summary(
+            ev["curve_consistency"], ev["classical_prediction"]["ruled_out"], ev["black"], ev["highlight"]))
+        ev["frames_mode"] = "single"
+        ev["n_frames"] = 1
+        ev["frame_positions"] = positions[:1]
+        return ev
+
+    cands = list(frame_evidences[0]["curve_consistency"])
+    union_ruled = {c for ev in frame_evidences for c in ev["classical_prediction"]["ruled_out"]}
+    pooled_black = {
+        "estimate_cv": round(min(ev["black"]["estimate_cv"] for ev in frame_evidences), 2),
+        "fine_floor_cv": round(min(ev["black"]["fine_floor_cv"] for ev in frame_evidences), 2),
+        "violation_tol_cv": round(min(ev["black"]["violation_tol_cv"] for ev in frame_evidences), 2),
+        "pixel_p0_1_cv": round(min(ev["black"]["pixel_p0_1_cv"] for ev in frame_evidences), 2),
+        "floor_spread_cv": round(min(ev["black"]["floor_spread_cv"] for ev in frame_evidences), 2),
+        "noise_at_floor_cv": round(float(np.mean([ev["black"]["noise_at_floor_cv"] for ev in frame_evidences])), 2),
+        "has_true_black": any(ev["black"]["has_true_black"] for ev in frame_evidences),
+        "method": f"pooled minimum across {len(frame_evidences)} frames",
+    }
+    plat_frames = [ev["highlight"] for ev in frame_evidences if ev["highlight"]["plateau_cv"] is not None]
+    best_plat = max(plat_frames, key=lambda h: h["clipped_fraction"]) if plat_frames else None
+    pooled_hl = {
+        "max_cv": round(max(ev["highlight"]["max_cv"] for ev in frame_evidences), 2),
+        "robust_max_cv": round(max(ev["highlight"]["robust_max_cv"] for ev in frame_evidences), 1),
+        "plateau_cv": best_plat["plateau_cv"] if best_plat else None,
+        "plateau_rgb_cv": best_plat["plateau_rgb_cv"] if best_plat else {"R": None, "G": None, "B": None},
+        "clipped_fraction": round(max(ev["highlight"]["clipped_fraction"] for ev in frame_evidences), 6),
+        "note": best_plat["note"] if best_plat else "no plateau detected across sampled frames",
+    }
+
+    pooled_cc: dict[str, dict] = {}
+    for cid in cands:
+        entries = [ev["curve_consistency"][cid] for ev in frame_evidences]
+        first = entries[0]
+        terms: dict[str, float] = {
+            "black": max(e["penalty_terms"]["black"] for e in entries),
+            "negative": max(e["penalty_terms"]["negative"] for e in entries),
+            "imaginary": max(e["penalty_terms"]["imaginary"] for e in entries),
+        }
+        has_ref_neutral = any("reference_neutral" in e["penalty_terms"] for e in entries)
+        has_ref_chroma = any("reference_chroma" in e["penalty_terms"] for e in entries)
+        if has_ref_neutral:
+            terms["reference_neutral"] = max(e["penalty_terms"].get("reference_neutral", 0.0) for e in entries)
+        if has_ref_chroma:
+            terms["reference_chroma"] = max(e["penalty_terms"].get("reference_chroma", 0.0) for e in entries)
+        mean_offset = float(np.mean([e["exposure_offset_stops"] for e in entries]))
+        terms["exposure"] = 0.0 if (has_ref_neutral and all(e["penalty_terms"]["exposure"] == 0.0 for e in entries)) \
+            else 0.5 * (mean_offset / EXPO_SIGMA_STOPS) ** 2
+        matched_eis = sorted({ei for e in entries for ei in (e.get("plateau_matches_ei") or [])})
+        terms["clip_match"] = -CLIP_BONUS if matched_eis else 0.0
+        pur_vals = [e["purity_p99"] for e in entries if e.get("purity_p99") is not None]
+        pooled_cc[cid] = {
+            "black_expected": first["black_expected"],
+            "black_delta": round(pooled_black["estimate_cv"] - first["black_expected"], 1),
+            "black_violation_cv": round(max(e["black_violation_cv"] for e in entries), 1),
+            "decoded_negative_fraction": round(max(e["decoded_negative_fraction"] for e in entries), 5),
+            "imaginary_fraction": round(max(e["imaginary_fraction"] for e in entries), 5),
+            "purity_p99": round(max(pur_vals), 3) if pur_vals else None,
+            "exposure_key": round(float(np.mean([e["exposure_key"] for e in entries])), 4),
+            "exposure_offset_stops": round(mean_offset, 2),
+            "clip_expected": first["clip_expected"],
+            "plateau_minus_clip_cv": (round(pooled_hl["plateau_cv"] - first["clip_expected"], 1)
+                                      if pooled_hl["plateau_cv"] is not None else None),
+            "plateau_matches_ei": matched_eis,
+            "formula_confidence": first["formula_confidence"],
+            "gamut_used": first["gamut_used"],
+            "penalty_terms": {k: round(v, 4) for k, v in terms.items()},
+            "penalty": round(sum(terms.values()), 4),
+        }
+    pen = np.array([pooled_cc[c]["penalty"] for c in cands])
+    w = np.exp(-(pen - pen.min()))
+    w /= w.sum()
+    for c, s in zip(cands, w):
+        pooled_cc[c]["score"] = round(float(s), 4)
+
+    pred = classical_prediction(pooled_cc, extra_ruled_out=union_ruled)
+    ident = identifiability_summary(pooled_cc, pred["ruled_out"], pooled_black, pooled_hl)
+    warnings = list(dict.fromkeys(w_msg for ev in frame_evidences for w_msg in ev.get("warnings") or []))
+    return {
+        "clip_id": clip_id,
+        "stem": clip_id,
+        "evidence_version": EVIDENCE_VERSION,
+        "frames_mode": "k3" if len(frame_evidences) == 3 and positions == ["p25", "p50", "p75"] else "multi",
+        "n_frames": len(frame_evidences),
+        "frame_positions": positions,
+        "images": [ev.get("image") for ev in frame_evidences],
+        "black": pooled_black,
+        "highlight": pooled_hl,
+        "expected_table": frame_evidences[0]["expected_table"],
+        "curve_consistency": pooled_cc,
+        "classical_prediction": pred,
+        "identifiability": ident,
+        "warnings": warnings,
+        "elapsed_s": round(sum(ev.get("elapsed_s", 0.0) for ev in frame_evidences), 2),
+    }
+
+
+def compute_clip_evidence(image_paths: list[str], clip_id: str,
+                          frame_positions: Optional[list[str]] = None,
+                          annotations: Optional[list[dict]] = None,
+                          reference_model: str = "synthetic") -> dict:
+    """Compute and pool physical evidence across one or more frames of a clip."""
+    evs = [compute_evidence(p, clip_id, stem=clip_id, annotations=annotations, reference_model=reference_model)
+           for p in image_paths]
+    return aggregate_clip_evidence(evs, clip_id, frame_positions=frame_positions)
+
+
+def _q16_to_q8(code: np.ndarray) -> np.ndarray:
+    """Repository 16-bit rounding followed by >> 8 shift (matches ``frames.to8`` + ``colorops.code_to_u16``)."""
+    u16 = np.rint(np.clip(code, 0.0, 1.0) * 65535.0).astype(np.uint16)
+    return (u16 >> 8).astype(np.uint8)
+
+
+def _load_rgb8(path: str) -> np.ndarray:
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise IOError(f"cannot read {path}")
+    if img.ndim == 2:
+        img = np.repeat(img[..., None], 3, axis=2)
+    img = img[..., :3][..., ::-1]
+    if img.dtype == np.uint16:
+        img = (img >> 8).astype(np.uint8)
+    elif img.dtype != np.uint8:
+        raise ValueError(f"unsupported dtype {img.dtype} in {path}")
+    return np.ascontiguousarray(img)
+
+
+def verify_common_scene_certificate(
+    image_paths: list[str],
+    source_curve: str,
+    target_curve: str,
+    observed_rgb8: np.ndarray,
+    source_native_linear: np.ndarray,
+    exposure_stops: float,
+    *,
+    require_rec709: bool = True,
+) -> dict:
+    """Zero-optimizer exact verifier for a shared-scene dual-encoding collision certificate.
+
+    Checks that ONE shared latent scene-linear field ``u = source_native_linear`` (in
+    ``source_curve``'s native gamut, with no white-balance fitting) and ONE global scalar
+    exposure shift ``a = 2 ** exposure_stops`` reproduce *every pixel* of *every frame* in
+    ``image_paths`` bit-for-bit under both ``source_curve`` and ``target_curve`` through
+    the repository's ``Q16 -> >>8`` quantizer:
+
+        Q8(f_source(u)) == Y   and   Q8(f_target(a * B * u)) == Y
+
+    where ``B`` is the exact ``source_gamut -> XYZ -> target_gamut`` 3x3 matrix.
+    """
+    rgb = np.asarray(observed_rgb8, dtype=np.uint8)
+    u = np.asarray(source_native_linear, dtype=np.float64)
+    if rgb.ndim != 2 or rgb.shape[1] != 3 or u.shape != rgb.shape:
+        raise ValueError("observed_rgb8 and source_native_linear must have identical shape (N, 3)")
+    src_g = curves.CURVE_SPECS[source_curve].gamut_id
+    dst_g = curves.CURVE_SPECS[target_curve].gamut_id
+    B = curves.xyz_to_gamut(dst_g) @ curves.gamut_to_xyz(src_g)
+    P709 = curves.xyz_to_gamut("rec709") @ curves.gamut_to_xyz(src_g)
+
+    a = 2.0 ** float(exposure_stops)
+    t_nat = (u @ B.T) * a
+    src_q8 = _q16_to_q8(curves.encode(source_curve, u))
+    tgt_q8 = _q16_to_q8(curves.encode(target_curve, t_nat))
+
+    rec709_lin = u @ P709.T
+    checks = {
+        "source_native_nonnegative": bool(np.all(u >= 0.0)),
+        "target_native_nonnegative": bool(np.all(t_nat >= 0.0)),
+        "rec709_nonnegative": bool(np.all(rec709_lin >= 0.0)),
+        "source_unique_exact": bool(np.array_equal(src_q8, rgb)),
+        "target_unique_exact": bool(np.array_equal(tgt_q8, rgb)),
+    }
+    keys = rgb.astype(np.uint32)
+    packed_keys = (keys[:, 0] << 16) | (keys[:, 1] << 8) | keys[:, 2]
+    order = np.argsort(packed_keys)
+    sorted_keys = packed_keys[order]
+    src_q8_sorted = src_q8[order]
+    tgt_q8_sorted = tgt_q8[order]
+    rgb_sorted = rgb[order]
+
+    frame_rows = []
+    all_frames_ok = True
+    total_pixels = 0
+    for p in image_paths:
+        orig = _load_rgb8(p)
+        flat = orig.reshape(-1, 3).astype(np.uint32)
+        kp = (flat[:, 0] << 16) | (flat[:, 1] << 8) | flat[:, 2]
+        idx = np.searchsorted(sorted_keys, kp)
+        in_bounds = idx < len(sorted_keys)
+        matched = bool(np.all(in_bounds) and np.array_equal(rgb_sorted[idx], orig.reshape(-1, 3)))
+        if not matched:
+            all_frames_ok = False
+            frame_rows.append({"image": _rel(p), "covered": False, "exact": False})
+            continue
+        re_src = src_q8_sorted[idx].reshape(orig.shape)
+        re_tgt = tgt_q8_sorted[idx].reshape(orig.shape)
+        h_orig = hashlib.sha256(orig.tobytes()).hexdigest()
+        h_src = hashlib.sha256(re_src.tobytes()).hexdigest()
+        h_tgt = hashlib.sha256(re_tgt.tobytes()).hexdigest()
+        exact = (h_orig == h_src == h_tgt)
+        all_frames_ok = all_frames_ok and exact
+        n_px = int(orig.shape[0] * orig.shape[1])
+        total_pixels += n_px
+        frame_rows.append({
+            "image": _rel(p), "covered": True, "exact": exact, "pixels": n_px,
+            "max_abs8_source": int(np.max(np.abs(re_src.astype(int) - orig.astype(int)))),
+            "max_abs8_target": int(np.max(np.abs(re_tgt.astype(int) - orig.astype(int)))),
+            "sha256_original": h_orig, "sha256_source": h_src, "sha256_target": h_tgt,
+        })
+
+    verified = (all_frames_ok and checks["source_native_nonnegative"] and checks["target_native_nonnegative"]
+                and checks["source_unique_exact"] and checks["target_unique_exact"]
+                and (checks["rec709_nonnegative"] or not require_rec709))
+    return {
+        "verified": bool(verified),
+        "source_curve": source_curve,
+        "target_curve": target_curve,
+        "exposure_stops": float(exposure_stops),
+        "exposure_multiplier": float(a),
+        "n_unique_rgb": int(len(rgb)),
+        "total_pixels": total_pixels,
+        "min_rec709_linear": float(rec709_lin.min()) if rec709_lin.size else 0.0,
+        "checks": checks,
+        "frames": frame_rows,
+    }
+
+
+def find_common_scene_certificate(
+    image_paths: list[str],
+    source_curve: str,
+    target_curve: str,
+    *,
+    require_rec709: bool = True,
+    max_exposure_stops: float = 4.0,
+    n_golden: int = 32,
+    n_iters: int = 60,
+) -> dict:
+    """Pure-NumPy solver + exact forward verifier for shared-scene RGB8 encoding ambiguity.
+
+    Searches for a single latent linear scene ``u`` (inside each observed RGB8 quantization cell)
+    and a single global exposure scalar ``a = 2^s`` (no white-balance fitting) such that both
+    ``source_curve`` and ``target_curve`` reproduce every pixel of ``image_paths`` with zero 8-bit
+    error. Every positive result is certified by ``verify_common_scene_certificate``.
+    """
+    t0 = time.time()
+    packed_all = []
+    for p in image_paths:
+        orig = _load_rgb8(p)
+        flat = orig.reshape(-1, 3).astype(np.uint32)
+        packed_all.append((flat[:, 0] << 16) | (flat[:, 1] << 8) | flat[:, 2])
+    u_packed = np.unique(np.concatenate(packed_all))
+    uniq = np.stack([(u_packed >> 16) & 0xFF, (u_packed >> 8) & 0xFF, u_packed & 0xFF], axis=1).astype(np.uint8)
+
+    k = uniq.astype(np.float64)
+    c_lo = np.where(uniq == 0, 0.0, (256.0 * k - 0.5 + 1e-4) / 65535.0)
+    c_hi = np.where(uniq == 255, 1.0, (256.0 * k + 255.5 - 1e-4) / 65535.0)
+    Ls = np.maximum(np.asarray(curves.decode(source_curve, c_lo), dtype=np.float64), 0.0)
+    Hs = np.asarray(curves.decode(source_curve, c_hi), dtype=np.float64)
+    Lt = np.maximum(np.asarray(curves.decode(target_curve, c_lo), dtype=np.float64), 0.0)
+    Ht = np.asarray(curves.decode(target_curve, c_hi), dtype=np.float64)
+    if np.any(Hs < Ls) or np.any(Ht < Lt):
+        return {"verified": False, "reason": "negative_box", "elapsed_s": round(time.time() - t0, 3)}
+
+    src_g = curves.CURVE_SPECS[source_curve].gamut_id
+    dst_g = curves.CURVE_SPECS[target_curve].gamut_id
+    B = curves.xyz_to_gamut(dst_g) @ curves.gamut_to_xyz(src_g)
+    P709 = curves.xyz_to_gamut("rec709") @ curves.gamut_to_xyz(src_g)
+
+    B_pos, B_neg = np.maximum(B, 0.0), np.minimum(B, 0.0)
+    bu_min = Ls @ B_pos.T + Hs @ B_neg.T
+    bu_max = Hs @ B_pos.T + Ls @ B_neg.T
+    if np.any((Ht <= 1e-12) & (bu_min > 1e-12)) or np.any(bu_max < -1e-12):
+        return {"verified": False, "reason": "outer_box_infeasible", "elapsed_s": round(time.time() - t0, 3)}
+
+    r_min_g, r_max_g = 2.0 ** (-max_exposure_stops), 2.0 ** max_exposure_stops
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r_lo = max(r_min_g, float(np.max(np.where(Ht > 1e-12, bu_min / Ht, r_min_g))))
+        r_hi = min(r_max_g, float(np.min(np.where(Lt > 1e-12, bu_max / Lt, r_max_g))))
+    if r_lo > r_hi:
+        return {"verified": False, "reason": "empty_outer_exposure_interval", "elapsed_s": round(time.time() - t0, 3)}
+
+    if require_rec709:
+        P_pos, P_neg = np.maximum(P709, 0.0), np.minimum(P709, 0.0)
+        if np.any(Hs @ P_pos.T + Ls @ P_neg.T < 0.0):
+            return {"verified": False, "reason": "rec709_box_negative", "elapsed_s": round(time.time() - t0, 3)}
+
+    t_span = np.maximum(Ht - Lt, 1e-12)
+    B_norm2 = np.sum(B * B, axis=1)
+    P_norm2 = np.sum(P709 * P709, axis=1)
+
+    def _eval_r(r: float, iters: int = n_iters) -> tuple[float, int, np.ndarray]:
+        u = 0.5 * (Ls + Hs)
+        rLt, rHt = r * Lt, r * Ht
+        for _ in range(iters):
+            for c in range(3):
+                bc = B[c]
+                val = u @ bc
+                diff = np.clip(val, rLt[:, c], rHt[:, c]) - val
+                if np.any(diff != 0.0):
+                    u = u + (diff / B_norm2[c])[:, None] * bc[None, :]
+            if require_rec709:
+                for c in range(3):
+                    pc = P709[c]
+                    val = u @ pc
+                    mask = val < 0.0
+                    if np.any(mask):
+                        u[mask] = u[mask] + (-val[mask] / P_norm2[c])[:, None] * pc[None, :]
+            u = np.clip(u, Ls, Hs)
+        bu = u @ B.T
+        viol = np.maximum(0.0, np.maximum(rLt - bu, bu - rHt)) / (r * t_span)
+        max_v = float(np.max(viol))
+        if require_rec709:
+            pmin = float(np.min(u @ P709.T))
+            if pmin < 0.0:
+                max_v = max(max_v, -pmin * 100.0)
+        if max_v <= 1e-3:
+            t_nat = bu / r
+            ok = (np.all(_q16_to_q8(curves.encode(source_curve, u)) == uniq, axis=1)
+                  & np.all(_q16_to_q8(curves.encode(target_curve, t_nat)) == uniq, axis=1)
+                  & np.all(t_nat >= 0.0, axis=1))
+            if require_rec709:
+                ok &= np.all((u @ P709.T) >= 0.0, axis=1)
+            nf = int(np.count_nonzero(~ok))
+        else:
+            nf = len(uniq)
+        return max_v, nf, u
+
+    phi = (math.sqrt(5.0) - 1.0) / 2.0
+    a_r, b_r = r_lo, r_hi
+    c_r, d_r = b_r - phi * (b_r - a_r), a_r + phi * (b_r - a_r)
+    fc, nfc, uc = _eval_r(c_r)
+    fd, nfd, ud = _eval_r(d_r)
+    best_r, best_v, best_nf, best_u = (c_r, fc, nfc, uc) if fc <= fd else (d_r, fd, nfd, ud)
+
+    for _ in range(n_golden):
+        if best_nf == 0:
+            break
+        if fc < fd:
+            b_r = d_r
+            d_r, fd, nfd, ud = c_r, fc, nfc, uc
+            c_r = b_r - phi * (b_r - a_r)
+            fc, nfc, uc = _eval_r(c_r)
+            if fc < best_v or nfc < best_nf:
+                best_r, best_v, best_nf, best_u = c_r, fc, nfc, uc
+        else:
+            a_r = c_r
+            c_r, fc, nfc, uc = d_r, fd, nfd, ud
+            d_r = a_r + phi * (b_r - a_r)
+            fd, nfd, ud = _eval_r(d_r)
+            if fd < best_v or nfd < best_nf:
+                best_r, best_v, best_nf, best_u = d_r, fd, nfd, ud
+
+    if best_nf > 0 and best_v < 1e-2:
+        v2, nf2, u2 = _eval_r(best_r, iters=200)
+        if nf2 < best_nf:
+            best_v, best_nf, best_u = v2, nf2, u2
+
+    if best_nf != 0:
+        return {
+            "verified": False,
+            "reason": "no_common_witness_found",
+            "min_max_violation": round(best_v, 6),
+            "best_exposure_stops": round(-math.log2(best_r), 6),
+            "elapsed_s": round(time.time() - t0, 3),
+        }
+
+    cert = verify_common_scene_certificate(
+        image_paths, source_curve, target_curve, uniq, best_u, -math.log2(best_r),
+        require_rec709=require_rec709,
+    )
+    cert["elapsed_s"] = round(time.time() - t0, 3)
+    return cert
 
 
 def _rel(p: str) -> str:
@@ -685,8 +1145,23 @@ def _init(cands: list[str]) -> None:
 
 
 def _work(args) -> dict:
-    image, clip_id, annotations = args
-    return compute_evidence(image, clip_id, stem=clip_id, annotations=annotations)
+    image_paths, clip_id, frame_positions, annotations = args
+    if len(image_paths) == 1:
+        ev = compute_evidence(image_paths[0], clip_id, stem=clip_id, annotations=annotations)
+        ev["frames_mode"] = "single"
+        ev["n_frames"] = 1
+        ev["frame_positions"] = frame_positions
+        return ev
+    return compute_clip_evidence(image_paths, clip_id, frame_positions=frame_positions, annotations=annotations)
+
+
+def _item_frame_paths(item: dict, root: Path, frames_mode: str) -> tuple[list[Path], list[str], str]:
+    inp = item.get("input") or {}
+    if frames_mode == "k3" and inp.get("frames_webp"):
+        paths = [root / p for p in inp["frames_webp"]]
+        pos = list(inp.get("frame_positions") or [f"f{i}" for i in range(len(paths))])
+        return paths, pos, ("k3" if len(paths) > 1 else "single")
+    return [root / inp["image_webp"]], ["p50"], "single"
 
 
 def main(argv=None) -> int:
@@ -699,6 +1174,8 @@ def main(argv=None) -> int:
     ap.add_argument("--patches", choices=["none", "synth_chart"], default="none",
                     help="synth_chart: read the synthetic chart's patches at their known positions "
                          "(only for the synthetic chart subset)")
+    ap.add_argument("--frames", choices=["single", "k3"], default="single",
+                    help="single: middle frame only (default); k3: pool physical evidence across all clip frames")
     ap.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--limit", type=int, default=None)
     a = ap.parse_args(argv)
@@ -712,19 +1189,26 @@ def main(argv=None) -> int:
     if a.limit:
         items = items[: a.limit]
     root = Path(a.data_root)
-    missing = [it["item_id"] for it in items if not (root / it["input"]["image_webp"]).is_file()]
+    resolved: list[tuple[dict, list[Path], list[str], str]] = []
+    missing: list[str] = []
+    for it in items:
+        paths, pos, eff_mode = _item_frame_paths(it, root, a.frames)
+        if all(p.is_file() for p in paths):
+            resolved.append((it, paths, pos, eff_mode))
+        else:
+            missing.append(it["item_id"])
     if missing:
         print(f"[warn] {len(missing)} frames not found under {root}, e.g. {missing[0]}", file=sys.stderr)
-    items = [it for it in items if it["item_id"] not in set(missing)]
-    if not items:
+    if not resolved:
         print("no curve items with frames found", file=sys.stderr)
         return 1
     ann = None
     if a.patches == "synth_chart":
         from cameralogbench.synth.chart import build_chart
         ann = build_chart()[1]
-    jobs = [(str(root / it["input"]["image_webp"]), it["clip_id"], ann) for it in items]
-    print(f"{len(items)} curve items, {len(cands)} candidate curves, patches={a.patches}", file=sys.stderr)
+    jobs = [([str(p) for p in paths], it["clip_id"], pos, ann) for it, paths, pos, _ in resolved]
+    print(f"{len(resolved)} curve items, {len(cands)} candidate curves, frames={a.frames}, patches={a.patches}",
+          file=sys.stderr)
     t0 = time.time()
     if a.workers > 1:
         with ProcessPoolExecutor(max_workers=a.workers, initializer=_init, initargs=(cands,)) as ex:
@@ -734,13 +1218,14 @@ def main(argv=None) -> int:
 
     ts = datetime.now().astimezone().isoformat(timespec="seconds")
     recs = []
-    for it, ev in zip(items, evs):
+    for (it, _, _, eff_mode), ev in zip(resolved, evs):
         options = list(it.get("options") or [])
         gold = it["gold"]
         accept = [c for c in dict.fromkeys(list(gold.get("accept") or []) + [gold.get("primary")]) if c in options]
         pred = predict(ev, ann is not None)
         ranked = [c for c in ev["classical_prediction"]["ranked"] if c in options]
         top2 = [pred] + [c for c in ranked if c != pred][:1]
+        ident = ev.get("identifiability") or {}
         recs.append({
             "run_tag": Path(a.out).stem, "model": "formula-baseline", "tier": "formula",
             "item_id": it["item_id"], "clip_id": it.get("clip_id"), "task": "curve",
@@ -749,7 +1234,9 @@ def main(argv=None) -> int:
             "choice_letter": None, "choice_id": pred, "top2_ids": top2,
             "correct": pred in accept, "top2_hit": any(t in accept for t in top2),
             "ranked": ev["classical_prediction"]["ranked"][:3], "ruled_out": ev["classical_prediction"]["ruled_out"],
-            "ts": ts, "prompt_version": None, "image_variant": "webp", "frames_mode": "single", "frame_pos": None,
+            "feasible_candidates": ident.get("feasible_candidates"),
+            "identifiability_tier": ident.get("tier"),
+            "ts": ts, "prompt_version": None, "image_variant": "webp", "frames_mode": eff_mode, "frame_pos": None,
             "image_path": it["input"]["image_webp"], "dry_run": False,
             "item_meta": {k: v for k, v in (it.get("meta") or {}).items() if k in ("subset", "source_class")},
         })

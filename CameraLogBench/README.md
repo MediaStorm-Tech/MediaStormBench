@@ -126,11 +126,22 @@ python -m cameralogbench.eval.runner \
 python -m cameralogbench.eval.score \
     --annotations data/CameraLogBench/annotations/real.jsonl \
     --results 'runs/real__*.jsonl' --report runs/real_report
+
+# optional: add clip-level photometric identifiability & feasible-set metrics
+python -m cameralogbench.evidence --annotations data/CameraLogBench/annotations/real.jsonl \
+    --data-root data/CameraLogBench --frames k3 --out runs/real__formula_k3.jsonl
+python -m cameralogbench.eval.score \
+    --annotations data/CameraLogBench/annotations/real.jsonl \
+    --evidence runs/real__formula_k3.evidence.jsonl \
+    --results 'runs/real__*.jsonl' --report runs/real_report_ident
 ```
 
 writes `runs/real_report.md` and `.csv`: accuracy, top-2 accuracy, accuracy over both option orders,
 abstention on `curve_absent`, per-class accuracy, confusion matrices, position-bias checks and sample
-answers. Every call counts: API errors and unparsable answers are wrong. Items whose clip is DJI D-Log M
+answers. Passing `--evidence` adds a photometric identifiability section (`feasible_hit` vs. chance,
+`phys_viol`, pure-physical tie hit rate, transfer-function-family accuracy modulo identical-OETF gamut
+twins, tier-stratified accuracy, and `curve_absent` split by whether feasible alternatives remain).
+Every call counts: API errors and unparsable answers are wrong. Items whose clip is DJI D-Log M
 (no published formula) are left out by default; it stays an answer option.
 
 ## Baselines and tools

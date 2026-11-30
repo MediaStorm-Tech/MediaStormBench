@@ -27,6 +27,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, Optional
 
+from cameralogbench import evidence as ev_mod
 from cameralogbench import taxonomy
 from cameralogbench.eval import prompts
 
@@ -117,6 +118,69 @@ def load_annotations(paths: list[Path]) -> dict[str, dict]:
                 it = json.loads(line)
                 items[it["item_id"]] = it
     return items
+
+
+def load_evidence(paths: list[Path]) -> dict[str, dict[str, Any]]:
+    """Load clip-level photometric identifiability records from ``*.evidence.jsonl`` files
+    or observation-level certificate files (carrying ``verified_admissible_encodings``).
+
+    Accepts both single-frame and multi-frame (``--frames k3``) evidence files, computes
+    ``identifiability`` on the fly for older evidence records that predate that field, and
+    merges certified ``verified_admissible_encodings`` when supplied alongside evidence files.
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for p in paths:
+        for line in Path(p).read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            cid = ev.get("clip_id") or (str(ev["item_id"]).split("__", 1)[0] if ev.get("item_id") else None)
+            if not cid:
+                continue
+            # Support observation-level certificate records (e.g. verified_admissible_encodings)
+            if "verified_admissible_encodings" in ev:
+                admissible = list(ev["verified_admissible_encodings"] or [])
+                entry = out.setdefault(cid, {
+                    "feasible": list(admissible),
+                    "ruled_out": [],
+                    "tied_pure": list(admissible),
+                    "tier": ev_mod.identifiability_tier(len(admissible)),
+                    "has_true_black": False,
+                    "has_highlight_plateau": False,
+                    "frames_mode": "k3",
+                })
+                entry["certified_admissible"] = admissible
+                entry["observationally_ambiguous"] = bool(ev.get("observationally_ambiguous", len(admissible) >= 2))
+                for c in admissible:
+                    if c not in entry["feasible"]:
+                        entry["feasible"].append(c)
+                continue
+            ident = ev.get("identifiability")
+            if ident is None and ev.get("curve_consistency") and ev.get("classical_prediction"):
+                ident = ev_mod.identifiability_summary(
+                    ev["curve_consistency"],
+                    ev["classical_prediction"].get("ruled_out") or [],
+                    ev.get("black") or {},
+                    ev.get("highlight") or {},
+                )
+            if ident is None:
+                continue
+            prev = out.get(cid) or {}
+            feasible = list(ident.get("feasible_candidates") or [])
+            for c in prev.get("certified_admissible") or []:
+                if c not in feasible:
+                    feasible.append(c)
+            out[cid] = {
+                **prev,
+                "feasible": feasible,
+                "ruled_out": list((ev.get("classical_prediction") or {}).get("ruled_out") or []),
+                "tied_pure": list(ident.get("tied_best_pure_physical") or []),
+                "tier": ident.get("tier") or ev_mod.identifiability_tier(len(feasible)),
+                "has_true_black": bool(ident.get("has_true_black")),
+                "has_highlight_plateau": bool(ident.get("has_highlight_plateau")),
+                "frames_mode": ev.get("frames_mode") or "single",
+            }
+    return out
 
 
 def attach_annotations(recs: list[dict], items: dict[str, dict]) -> int:
@@ -287,8 +351,112 @@ def _budget(r: dict) -> str:
     return f"{budget}/{eff}" if eff else budget
 
 
+def _clip_id_of(r: dict) -> Optional[str]:
+    if r.get("clip_id"):
+        return str(r["clip_id"])
+    iid = r.get("item_id")
+    return str(iid).split("__", 1)[0] if iid else None
+
+
+def _identifiability_metrics(rs: list[dict], task: str, evidence_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Photometric identifiability and feasible-set metrics for one (model, tier, task) group."""
+    out: dict[str, Any] = {
+        "ev_n": 0, "mean_feasible": NAN, "feasible_hit": NAN, "feasible_rand": NAN,
+        "phys_viol_rate": NAN, "tied_phys_hit": NAN, "tf_acc": NAN,
+        "by_tier": {}, "by_cue": {},
+        "absent_no_feasible_n": 0, "absent_no_feasible_abstain": NAN,
+        "absent_has_feasible_n": 0, "absent_has_feasible_abstain": NAN,
+        "absent_switch_feasible": NAN, "absent_switch_ruled_out": NAN,
+    }
+    if task == "curve":
+        matched = []
+        for r in rs:
+            if (r.get("gold") or {}).get("primary") == taxonomy.NOT_LOG:
+                continue
+            ev = evidence_map.get(_clip_id_of(r) or "")
+            if ev is not None:
+                matched.append((r, ev))
+        if not matched:
+            return out
+        out["ev_n"] = len(matched)
+        f_sizes, f_hits, f_rands, viols, tied_hits, tf_hits = [], [], [], [], [], []
+        by_tier: dict[str, list[tuple[bool, bool, bool]]] = defaultdict(list)
+        by_cue: dict[str, list[tuple[bool, bool, bool]]] = defaultdict(list)
+        for r, ev in matched:
+            opts = r["options"]
+            opt_set = set(opts)
+            feas = set(ev["feasible"]) & opt_set
+            ruled = set(ev["ruled_out"]) & opt_set
+            tied = set(ev["tied_pure"]) & opt_set
+            choice = r.get("choice_id")
+            f_sizes.append(float(len(feas)))
+            f_hit = bool(choice in feas)
+            v_hit = bool(choice in ruled)
+            f_hits.append(float(f_hit))
+            f_rands.append(len(feas) / len(opts) if opts else 0.0)
+            viols.append(float(v_hit))
+            tied_hits.append(float(choice in tied))
+            acc_tfs = {ev_mod.transfer_family(a) for a in accept_of(r)}
+            tf_hits.append(float(choice is not None and ev_mod.transfer_family(choice) in acc_tfs))
+            rec_ok = bool(r.get("correct") is True)
+            by_tier[ev["tier"]].append((rec_ok, f_hit, v_hit))
+            if ev["has_true_black"]:
+                by_cue["true_black"].append((rec_ok, f_hit, v_hit))
+            if ev["has_highlight_plateau"]:
+                by_cue["highlight_plateau"].append((rec_ok, f_hit, v_hit))
+            if not ev["has_true_black"] and not ev["has_highlight_plateau"]:
+                by_cue["neither"].append((rec_ok, f_hit, v_hit))
+        out["mean_feasible"] = _mean(f_sizes)
+        out["feasible_hit"] = _mean(f_hits)
+        out["feasible_rand"] = _mean(f_rands)
+        out["phys_viol_rate"] = _mean(viols)
+        out["tied_phys_hit"] = _mean(tied_hits)
+        out["tf_acc"] = _mean(tf_hits)
+        out["by_tier"] = {
+            t: {"n": len(v), "acc": _mean([float(x[0]) for x in v]),
+                "feasible_hit": _mean([float(x[1]) for x in v]),
+                "phys_viol_rate": _mean([float(x[2]) for x in v])}
+            for t, v in by_tier.items()
+        }
+        out["by_cue"] = {
+            c: {"n": len(v), "acc": _mean([float(x[0]) for x in v]),
+                "feasible_hit": _mean([float(x[1]) for x in v]),
+                "phys_viol_rate": _mean([float(x[2]) for x in v])}
+            for c, v in by_cue.items()
+        }
+    elif task == "curve_absent":
+        no_feas_abst: list[float] = []
+        has_feas_abst: list[float] = []
+        has_feas_sw_feas: list[float] = []
+        has_feas_sw_ruled: list[float] = []
+        for r in rs:
+            ev = evidence_map.get(_clip_id_of(r) or "")
+            if ev is None:
+                continue
+            opt_set = set(r["options"])
+            rem_feas = set(ev["feasible"]) & opt_set
+            rem_ruled = set(ev["ruled_out"]) & opt_set
+            choice = r.get("choice_id")
+            abstained = choice == taxonomy.UNDETERMINED
+            if not rem_feas:
+                no_feas_abst.append(float(abstained))
+            else:
+                has_feas_abst.append(float(abstained))
+                has_feas_sw_feas.append(float(choice in rem_feas))
+                has_feas_sw_ruled.append(float(choice in rem_ruled))
+        out["ev_n"] = len(no_feas_abst) + len(has_feas_abst)
+        out["absent_no_feasible_n"] = len(no_feas_abst)
+        out["absent_no_feasible_abstain"] = _mean(no_feas_abst)
+        out["absent_has_feasible_n"] = len(has_feas_abst)
+        out["absent_has_feasible_abstain"] = _mean(has_feas_abst)
+        out["absent_switch_feasible"] = _mean(has_feas_sw_feas)
+        out["absent_switch_ruled_out"] = _mean(has_feas_sw_ruled)
+    return out
+
+
 def group_metrics(rs: list[dict], index: dict[tuple, dict],
-                  index_rot: Optional[dict[tuple, dict]] = None) -> dict[str, Any]:
+                  index_rot: Optional[dict[tuple, dict]] = None,
+                  evidence_map: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
     n = len(rs)
     task = rs[0]["task"]
     valid = [r for r in rs if r.get("choice_id")]
@@ -381,6 +549,15 @@ def group_metrics(rs: list[dict], index: dict[tuple, dict],
             if gc:
                 hits.append(float(camera_match(r.get("camera_candidates_pred") or [], gc)))
         m["model_hit"], m["model_hit_n"] = _mean(hits), len(hits)
+
+    if evidence_map is not None:
+        ident = _identifiability_metrics(rs, task, evidence_map)
+        m["ident"] = ident
+        for k_id in ("ev_n", "mean_feasible", "feasible_hit", "feasible_rand", "phys_viol_rate",
+                     "tied_phys_hit", "tf_acc", "absent_no_feasible_n", "absent_no_feasible_abstain",
+                     "absent_has_feasible_n", "absent_has_feasible_abstain",
+                     "absent_switch_feasible", "absent_switch_ruled_out"):
+            m[k_id] = ident[k_id]
     return m
 
 
@@ -408,6 +585,10 @@ CSV_COLS = ["model", "tier", "task", "n", "n_items", "Z", "E", "salvaged", "acc_
             "incomplete_items", "dual", "dual_n", "src_correct", "abstain_given_src_correct", "maj_top1", "rand_top1", "maj_top2", "rand_top2", "pos_max",
             "pos_max_letter", "pos_gold", "pos_uniform", "abstain", "not_log", "n_conf", "mean_conf", "ece10", "brier",
             "ev_v0", "ev_loose", "brand_acc", "model_hit", "model_hit_n", "per_class"]
+
+IDENT_CSV_COLS = ["ev_n", "mean_feasible", "feasible_hit", "feasible_rand", "phys_viol_rate", "tied_phys_hit",
+                  "tf_acc", "absent_no_feasible_n", "absent_no_feasible_abstain", "absent_has_feasible_n",
+                  "absent_has_feasible_abstain", "absent_switch_feasible", "absent_switch_ruled_out"]
 
 
 def render(recs: list[dict], groups: dict[tuple, dict], sources: list[str], title: str,
@@ -529,6 +710,57 @@ def render(recs: list[dict], groups: dict[tuple, dict], sources: list[str], titl
             for e in evidence_texts(r)[:3]:
                 L.append(f"  - evidence: {clip(e)}")
         L.append("")
+
+    curve_ident_keys = [k for k in keys if k[2] == "curve" and (groups[k].get("ident") or {}).get("ev_n")]
+    absent_ident_keys = [k for k in keys if k[2] == "curve_absent" and (groups[k].get("ident") or {}).get("ev_n")]
+    if curve_ident_keys or absent_ident_keys:
+        L.append("## 6. Photometric identifiability and feasible-set analysis\n")
+        L.append("Separates exact recording-setting accuracy from photometric consistency using clip-level "
+                 "physical screening (`--evidence`). `feasible_hit` = share of Log-clip predictions inside the "
+                 "clip's physically feasible official set (compare with chance baseline `feasible_rand`); "
+                 "`phys_viol` = share choosing a physically ruled-out curve; `tied_phys_hit` = share inside "
+                 "the pure-physical tie set (without exposure prior or asymmetric clip bonus); `tf_acc` = "
+                 "accuracy modulo identical-OETF gamut twins (Apple Log / Log 2; F-Log2 / F-Log2 C).\n")
+        if curve_ident_keys:
+            rows = []
+            for k in curve_ident_keys:
+                idn = groups[k]["ident"]
+                tier_str = "; ".join(
+                    f"{t} {f2(idn['by_tier'][t]['acc'])} (n={idn['by_tier'][t]['n']})"
+                    for t in ("unique", "narrow", "ambiguous", "overconstrained") if t in idn["by_tier"]
+                )
+                rows.append([
+                    k[0], k[1], str(idn["ev_n"]), f"{idn['mean_feasible']:.1f}",
+                    f2(groups[k]["acc_top1"]), f2(idn["tf_acc"]),
+                    f"{f2(idn['feasible_hit'])} / {f2(idn['feasible_rand'])}",
+                    f2(idn["tied_phys_hit"]), f2(idn["phys_viol_rate"]), tier_str or "-",
+                ])
+            L.append(md_table(
+                ["model", "tier", "n_ev", "mean |F|", "acc", "tf_acc", "feasible_hit / rand",
+                 "tied_phys_hit", "phys_viol", "acc by identifiability tier"],
+                rows,
+            ))
+            L.append("")
+        if absent_ident_keys:
+            L.append("On `curve_absent` (gold removed from options), clips are split into those with no "
+                     "remaining physically feasible official curve (`no_feasible`: abstention photometrically "
+                     "mandated) and those where feasible alternatives remain (`has_feasible`, distinguishing "
+                     "switches to a remaining feasible curve from switches to a ruled-out curve).\n")
+            rows = []
+            for k in absent_ident_keys:
+                idn = groups[k]["ident"]
+                rows.append([
+                    k[0], k[1],
+                    f"{f2(idn['absent_no_feasible_abstain'])} (n={idn['absent_no_feasible_n']})",
+                    f"{f2(idn['absent_has_feasible_abstain'])} (n={idn['absent_has_feasible_n']})",
+                    f2(idn["absent_switch_feasible"]), f2(idn["absent_switch_ruled_out"]),
+                ])
+            L.append(md_table(
+                ["model", "tier", "abstain | no_feasible", "abstain | has_feasible",
+                 "switch->feasible", "switch->ruled_out"],
+                rows,
+            ))
+            L.append("")
     return "\n".join(L)
 
 
@@ -536,6 +768,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--results", nargs="+", required=True, help="results .jsonl file(s) or glob(s)")
     ap.add_argument("--annotations", nargs="*", default=[], help="annotation .jsonl file(s) of the scored items")
+    ap.add_argument("--evidence", nargs="*", default=[],
+                    help="clip-level .evidence.jsonl file(s) from cameralogbench.evidence for identifiability-aware "
+                         "and feasible-set scoring")
     ap.add_argument("--report", default=None,
                     help="output path prefix for <prefix>.md / <prefix>.csv (default: next to the first results "
                          "file, <name>_report)")
@@ -554,6 +789,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         missing = attach_annotations(recs, load_annotations([Path(p) for p in a.annotations]))
         if missing:
             print(f"[warn] {missing} records have no item in the annotations", file=sys.stderr)
+    ev_paths = sorted({Path(p) for g in a.evidence for p in (glob.glob(g) or [g])})
+    ev_paths = [p for p in ev_paths if p.is_file()]
+    evidence_map = load_evidence(ev_paths) if ev_paths else None
     recs = [r for r in recs if r.get("gold") is not None or r.get("accept_ids") is not None]
     excl = set(a.exclude_curves or [])
     n_before = len(recs)
@@ -572,18 +810,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     buckets: dict[tuple, list[dict]] = defaultdict(list)
     for r in recs:
         buckets[(r["model"], tier_label(r), r["task"])].append(r)
-    groups = {k: group_metrics(v, index, index_rot) for k, v in buckets.items()}
+    groups = {k: group_metrics(v, index, index_rot, evidence_map=evidence_map) for k, v in buckets.items()}
 
     prefix = Path(a.report) if a.report else paths[0].with_name(paths[0].stem + "_report")
     prefix.parent.mkdir(parents=True, exist_ok=True)
     md = render(recs, groups, [str(p) for p in paths], prefix.name, superseded, note)
     md_path, csv_path = prefix.with_name(prefix.name + ".md"), prefix.with_name(prefix.name + ".csv")
     md_path.write_text(md, encoding="utf-8")
+    csv_cols = CSV_COLS + (IDENT_CSV_COLS if evidence_map is not None else [])
     with csv_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_COLS)
+        w = csv.DictWriter(f, fieldnames=csv_cols)
         w.writeheader()
         for (mdl, tl, task), g in sorted(groups.items()):
-            row = {c: g.get(c) for c in CSV_COLS}
+            row = {c: g.get(c) for c in csv_cols}
             row.update(model=mdl, tier=tl, task=task, per_class=json.dumps(g["per_class"], ensure_ascii=False))
             for c, v in row.items():
                 if isinstance(v, float):
