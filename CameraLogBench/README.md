@@ -85,6 +85,10 @@ correct option removed; the right answer is "Cannot be determined"). Frames are 
 lossless WebP, with no LUT, colour transform or ICC profile applied. Single-image subsets have only
 `input.image_webp`.
 
+## Inspect a chart in the browser
+
+The [local Log inspector](web/log-inspector/README.md) accepts a frame containing a ColorChecker Classic 24, ranks candidate encodings and can preview a second frame with the fitted settings. Its JavaScript runs entirely on the device.
+
 ## Run an evaluation
 
 The runner talks to any OpenAI-compatible `/chat/completions` endpoint. Claude models run with `--effort`
