@@ -1,0 +1,332 @@
+{
+  "clip_id": "R116",
+  "item_id": "R116__curve",
+  "subset": "real",
+  "gold": "apple_log2",
+  "model_id": "claude-opus-5-5",
+  "model": "Claude Opus 5.5",
+  "dev": "anthropic",
+  "model_logo": "claude",
+  "harness": "Claude Code",
+  "harness_logo": "harness-claude-code",
+  "tool_tier": "open",
+  "choice": "apple_log",
+  "correct": false,
+  "n_steps": 18,
+  "minutes": 4.3,
+  "output_tokens": 16913,
+  "saw_image": true,
+  "answer": {
+    "open_answer": "Camera-original log, most likely an iPhone shot in Apple Log (Rec.2020 primaries). The frames are flat, with a raised floor and a soft clip near 834. Second guess: a 95-black-family log (D-Log / LogC3) that was heavily overexposed.",
+    "evidence": [
+      "Clearly scene-referred log: very low contrast, 1st-99th percentile of luma is only ~268-796 (10-bit) in a sunny scene with hard shadows, and no code value reaches display black or white",
+      "Darkest pixels ~172-200 and deep hedge shadows ~210-240, well above 95 and consistent with a raised floor (Apple Log black 154). Nothing sits near 64 or 0, so it is not display-referred",
+      "Hard highlight plateau in clipped sky/sun at R/G/B ~ 833/831/826 (8-bit 207-208), with almost nothing above ~840. A 95-family curve would put this at +5.3 to +5.8 stops over grey; Apple Log puts it at +3.9 stops, which is a typical phone-sensor clip",
+      "Neutral pavement: sunlit ~ R732 G715 B699, shaded ~ 594/590/589, so white balance is neutral in code values. With Apple Log the sunlit pavement decodes to ~+2.5 stops and the shade to ~+1 stop over 18% grey, which looks like plausible auto-exposure. Any 95-family curve (S-Log3/D-Log/LogC3/F-Log2) needs a ~4-stop overexposure",
+      "Unmodified decoded previews: the Apple Log decode looks naturally exposed. The S-Log3/D-Log/LogC3/F-Log2 decodes are blown out by about 2 stops. LogC4/BMD/Log3G10 would imply absurd overexposure (+6.7, +5.3 and ~+6 stops on sunlit pavement)",
+      "Gamut check on the most saturated pixels (sunlit yellow-green ginkgo, dominant wavelength ~573 nm). RWG puts 98% of them outside the spectral locus, KineWG ~20% and Cinema Gamut ~10%, which rules those out. Rec.2020 gives a plausible purity of ~0.59; AWG3/S-Gamut3.Cine/D-Gamut give ~0.75",
+      "D-Log M (community fit) would compress the scene to only ~4.7 stops from deep shadow to sunlit pavement and the sun/shade ratio to ~1 stop, which is too low for the crisp sun shadows seen here"
+    ],
+    "top2": [
+      "J",
+      "K"
+    ],
+    "choice": "J"
+  },
+  "steps": [
+    {
+      "step": 1,
+      "source": "user",
+      "kind": "note",
+      "message": "You are a senior DIT and colorist with deep, hands-on knowledge of camera log encodings, their transfer functions and native colour gamuts. Each image file named below is an 8-bit screenshot of a video frame exactly as the file stores it: we applied no LUT, colour-space transform, grade or display transform of our own, so pixel values are the file's code values scaled down to 8 bits (multiply by about 4 to get 10-bit code values on a 0-1023 scale). The file itself may be a camera-original log recording, or it may already be display-referred (e.g. Rec.709 / a baked-in look); deciding which is part of the task.\n\n3 frames from the same clip, in time order, taken at 25%, 50%, 75% of its duration, are the files /app/frame_p25.webp, /app/frame_p50.webp, /app/frame_p75.webp (lossless WebP, 8-bit). They share one encoding; use all of them.\n\nYou are working in a Linux container without network access. Python 3 with NumPy, SciPy, Pillow, OpenCV, scikit-image, Matplotlib, colour-science and OpenColorIO is installed; no other package can be installed. /app/reference/camera_log_digest.md is a digest of the camera manufacturers' white papers (encoding formulas and key code values). The `logtool` command decodes a frame with any candidate encoding; /app/TOOLS.md lists what is available.\n\nQuestion: Which camera log encoding (transfer function) and native colour gamut was this footage most likely recorded in?\n\nWork in this order:\n1. Before reading the options, write your own free-text best guess of the encoding and gamut in \"open_answer\".\n2. List the cues you relied on in \"evidence\". Be quantitative wherever you can: estimated black level / darkest code value, where a neutral mid-grey or skin tone sits, highlight clip or plateau code value, hue bias of strongly saturated colours. Give code values on the 10-bit scale (0-1023) or normalised 0-1.\n3. Pick your two most likely options (\"top2\", most likely first) and your single final answer (\"choice\", normally the first entry of \"top2\"). Use option letters only.\n\nOptions:\nA. ARRI LogC3 / ALEXA Wide Gamut (AWG3)\nB. ARRI LogC4 / ALEXA Wide Gamut 4 (AWG4)\nC. Sony S-Log3 / S-Gamut3.Cine\nD. DJI D-Log / D-Gamut\nE. DJI D-Log M\nF. RED Log3G10 / REDWideGamutRGB\nG. Canon C-Log2 / Cinema Gamut\nH. Canon C-Log3 / Cinema Gamut\nI. Blackmagic Film Gen 5 / Blackmagic Wide Gamut Gen 5\nJ. Apple Log / Rec.2020\nK. Apple Log 2 / Apple Wide Gamut\nL. Fujifilm F-Log2 / F-Gamut (Rec.2020 primaries)\nM. Fujifilm F-Log2 C / F-Gamut C\nN. Nikon N-Log / Rec.2\n... [truncated 522 chars]",
+      "summary": "Reasoning / summary note"
+    },
+    {
+      "step": 2,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; cat TOOLS.md; ls; python3 -c \"\nfrom PIL import Image; import numpy as np\nfor f in ['frame_p25','frame_p50','frame_p75']:\n    a=np.asarray(Image.open(f+'.webp').convert('RGB')).astype(float)\n    print(f,a.shape)\n    for c in range(3):\n        x=a[...,c].ravel(); print(' ',np.percentile(x,[0,0.1,1,5,25,50,75,95,99,99.9,100])*4)\n\""
+          }
+        }
+      ],
+      "observations": [
+        "# Tools in this environment\n\n- Python 3 with NumPy, SciPy, Pillow, OpenCV, scikit-image, Matplotlib, colour-science (`import colour`) and\n  OpenColorIO (`import PyOpenColorIO`; its built-in ACES configs are available as `ocio://default` and\n  `ocio://studio-config-latest`).\n- `/app/reference/camera_log_digest.md`: a digest of the camera manufacturers' white papers, with the encoding\n  formulas, the native gamut primaries and the key code values of every candidate encoding.\n- `logtool`: decodes a frame with a candidate encoding, using the manufacturers' published formulas.\n\n```\nlogtool list                                   # candidates and their key 10-bit code values\nlogtool decode <encoding> <image> -o out.png   # treat the image as <encoding>, write a Rec.709 preview\nlogtool decode-all <image> -d previews/        # one preview per candidate + statistics of the decoded image\nlogtool patch <image> X Y W H                  # mean code value of a rectangle + its linear value per candidate\n```\n\nThe Python module behind `logtool` is `/opt/logtool/logcurves/curves.py` (`curves.decode(id, code)`,\n`curves.encode(id, linear)`, `curves.gamut_to_xyz(gamut_id)`).\n\nThere is no network access and no package can be installed.\nTOOLS.md\nframe_p25.webp\nframe_p50.webp\nframe_p75.webp\nreference\nframe_p25 (1080, 1920, 3)\n  [196. 236. 272. 332. 460. 564. 660. 760. 796. 828. 852.]\n  [176. 236. 268. 332. 452. 560. 652. 744. 784. 824. 852.]\n  [144. 232. 264. 308. 400. 528. 620. 716. 768. 816. 848.]\nframe_p50 (1080, 1920, 3)\n  [180. 240. 272. 336. 460. 568. 660. 756. 796. 832. 852.]\n  [172. 240. 268. 332. 456. 564. 652. 744. 788. 832. 844.]\n  [172. 236. 268. 308. 404. 532. 624. 716. 768. 828. 844.]\nframe_p75 (1080, 1920, 3)\n  [188. 240. 272. 336. 460. 568. 660. 756. 796. 832. 848.]\n  [176. 236. 268. 332. 456. 564. 652. 744. 788. 832. 840.]\n  [156. 232. 264. 308. 404. 532. 624. 716. 768. 828. 848.]\n\n[stdout]\n# Tools in this environment\n\n- Python 3 with NumPy, SciPy, Pillow, OpenCV, scikit-im\n... [truncated 1860 chars]"
+      ],
+      "summary": "Run Python: pixel stats / histogram"
+    },
+    {
+      "step": 3,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; logtool list; python3 -c \"\nfrom PIL import Image\nfor f in ['frame_p25','frame_p50','frame_p75']:\n    Image.open(f+'.webp').convert('RGB').resize((960,540)).save('/tmp/'+f+'.png')\n\""
+          }
+        }
+      ],
+      "observations": [
+        "id               encoding / gamut                                          black  18%grey  90%white   clip  EI\narri_logc3       ARRI LogC3 / ALEXA Wide Gamut (AWG3)                         95      400       572    976  curve\narri_logc4       ARRI LogC4 / ALEXA Wide Gamut 4 (AWG4)                       95      285       428   1023  none\nsony_slog3       Sony S-Log3 / S-Gamut3.Cine                                  95      420       598   1023  none\ndji_dlog         DJI D-Log / D-Gamut                                          95      408       586    948  clip_only\ndji_dlogm        DJI D-Log M                                                   3      409       697   1023  none\nred_log3g10      RED Log3G10 / REDWideGamutRGB                                94      341       494   1023  none\ncanon_clog2      Canon C-Log2 / Cinema Gamut                                  95      407       575   1023  none\ncanon_clog3      Canon C-Log3 / Cinema Gamut                                 128      351       577   1023  none\nbmd_film_gen5    Blackmagic Film Gen 5 / Blackmagic Wide Gamut Gen 5          95      392       533   1023  none\napple_log        Apple Log / Rec.2020                                        154      500       697   1023  none\napple_log2       Apple Log 2 / Apple Wide Gamut                              154      500       697   1023  none\nfuji_flog2       Fujifilm F-Log2 / F-Gamut (Rec.2020 primaries)               95      400       570   1023  none\nfuji_flog2c      Fujifilm F-Log2 C / F-Gamut C                                95      400       570   1023  none\nnikon_nlog       Nikon N-Log / Rec.2020                                      127      372       603   1023  none\nkine_log3        Kinefinity KineLOG3 / Kinefinity Wide Gamut                  95      401       585   1023  none\n\nCode values are 10-bit full range (0-1023); an 8-bit pixel value times 1023/255 gives this scale.\nEI: 'curve' = the curve changes with exposure index (pass --ei), 'clip_only' = only the c\n... [truncated 2080 chars]"
+      ],
+      "summary": "Run shell / Python (1 call)"
+    },
+    {
+      "step": 4,
+      "source": "agent",
+      "kind": "vision",
+      "tool_calls": [
+        {
+          "tool": "Read",
+          "args": {
+            "file_path": "/tmp/frame_p50.png"
+          }
+        },
+        {
+          "tool": "Read",
+          "args": {
+            "file_path": "/tmp/frame_p25.png"
+          }
+        }
+      ],
+      "observations": [
+        "{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"[base64/binary stripped: 185684 chars]\", \"media_type\": \"image/jpeg\"}}\n\n[metadata] {\"type\": \"image\", \"file\": {\"base64\": \"[base64/binary stripped: 185684 chars]\", \"type\": \"image/jpeg\", \"originalSize\": 835305, \"dimensions\": {\"originalWidth\": 960, \"originalHeight\": 540, \"displayWidth\": 960, \"displayHeight\": 540}}}",
+        "{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"[base64/binary stripped: 186772 chars]\", \"media_type\": \"image/jpeg\"}}\n\n[metadata] {\"type\": \"image\", \"file\": {\"base64\": \"[base64/binary stripped: 186772 chars]\", \"type\": \"image/jpeg\", \"originalSize\": 839502, \"dimensions\": {\"originalWidth\": 960, \"originalHeight\": 540, \"displayWidth\": 960, \"displayHeight\": 540}}}"
+      ],
+      "summary": "Inspect original frame(s): frame_p50.png, frame_p25.png"
+    },
+    {
+      "step": 5,
+      "source": "agent",
+      "kind": "spec",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; grep -n -i -E \"clip|max|plateau|sensor|satur\" reference/camera_log_digest.md | head -80"
+          }
+        }
+      ],
+      "observations": [
+        "5:Conventions: code values are 10-bit full range (normalised value x 1023). Scene-linear input: 0.18 = 18% grey card, 0.90 = 90% white card. All gamuts use a D65 white point. \"clip @1.0\" = scene-linear value that reaches code 1023; real cameras usually clip lower.\n9:| Encoding | Native gamut | 0% black | 18% grey | 90% white | CV/stop @grey | clip @1.0 (stops > grey) | EI-dependent |\n14:| DJI D-Log | D-Gamut | 95 | 408 | 586 | 74 | 42 (+7.9) | clip level only |\n69:| EI | sensor clip | 90% white | CV/stop @grey |\n83:DJI D-Log, Zenmuse X9 whitepaper (2022): one curve at every EI; only the clip level moves: 948 at EI 800, 1000, 1250, 1600, 2000, 2500, 3200, 5000, 6400, 8000, 10000, 12800; 921 at EI 640, 4000; 895 at EI 500; 868 at EI 400; 842 at EI 320; 816 at EI 250; 789 at EI 200.\n109:- **Clip behaviour**: LogC3 and D-Log clip levels move with EI (section 4). Log3G10 reaches 1.0 only at 184 (10 stops over grey), BMD Gen 5 at 223, LogC4 at 470, so their highlights usually clip well below 1023 at a camera-specific level.\n110:- **Gamut (blue primary y)**: Kinefinity WG -0.224, AWG3 -0.102, Cinema Gamut -0.100, S-Gamut3.Cine -0.087, RWG -0.085, BMD WG -0.082, D-Gamut -0.080, S-Gamut3 -0.050, AWG4 -0.031, Rec.2020 +0.046. RWG (green y 1.494), Kinefinity WG (1.148) and Cinema Gamut (1.14) contain large imaginary regions. The same saturated object therefore has different RGB code ratios in each encoding.\n111:- **EI dependence**: only LogC3 changes the curve itself (section 4); D-Log changes only the clip level; all others are single curves.\n118:4. Look for a hard highlight plateau (many pixels at one identical value, often in all channels). Compare its code with the documented clip levels (section 4). A plateau above a curve's maximum possible code rules that curve out.\n119:5. Decode saturated, well-exposed patches with each candidate curve + gamut to XYZ. Physically real surface colours stay inside the spectral locus; many negative or out-of-locus results mean the assumed \n... [truncated 3644 chars]"
+      ],
+      "summary": "Read specification / curve definitions"
+    },
+    {
+      "step": 6,
+      "source": "agent",
+      "kind": "spec",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; sed -n 1,130p reference/camera_log_digest.md"
+          }
+        }
+      ],
+      "observations": [
+        "# Log encoding reference digest (auto-generated by bench/curves.py - do not edit by hand)\n\nSections 1-5 restate the manufacturers' published specifications. Sections 6-8 are reading guidance written by the benchmark authors.\n\nConventions: code values are 10-bit full range (normalised value x 1023). Scene-linear input: 0.18 = 18% grey card, 0.90 = 90% white card. All gamuts use a D65 white point. \"clip @1.0\" = scene-linear value that reaches code 1023; real cameras usually clip lower.\n\n## 1. Key code values (10-bit)\n\n| Encoding | Native gamut | 0% black | 18% grey | 90% white | CV/stop @grey | clip @1.0 (stops > grey) | EI-dependent |\n|---|---|---|---|---|---|---|---|\n| ARRI LogC3 | ALEXA Wide Gamut (AWG3) | 95 | 400 | 572 | 72 | 55.08 (+8.3) | yes - curve changes with EI |\n| ARRI LogC4 | ALEXA Wide Gamut 4 (AWG4) | 95 | 285 | 428 | 57 | 469.8 (+11.3) | no |\n| Sony S-Log3 | S-Gamut3.Cine | 95 | 420 | 598 | 74 | 38.42 (+7.7) | no |\n| DJI D-Log | D-Gamut | 95 | 408 | 586 | 74 | 42 (+7.9) | clip level only |\n| DJI D-Log M (unverified) | undocumented | 3 | 409 | 697 | 112 | 4.8 (+4.7) | no |\n| RED Log3G10 | REDWideGamutRGB | 94 | 341 | 494 | 63 | 184.32 (+10.0) | no |\n| Canon Log 3 | Cinema Gamut | 128 | 351 | 577 | 85 | 14.67 (+6.3) | no |\n| BMD Film Gen 5 | Blackmagic Wide Gamut Gen 5 | 95 | 392 | 533 | 60 | 222.86 (+10.3) | no |\n| Apple Log | Rec.2020 | 154 | 500 | 697 | 83 | 12 (+6.1) | no |\n| Fujifilm F-Log2 | F-Gamut (Rec.2020 primaries) | 95 | 400 | 570 | 71 | 58.25 (+8.3) | no |\n| Nikon N-Log | Rec.2020 | 127 | 372 | 603 | 83 | 14.78 (+6.4) | no |\n| Kinefinity KineLOG3 | Kinefinity Wide Gamut | 95 | 401 | 585 | 76 | 35.85 (+7.6) | no |\n| Canon Log 2 | Cinema Gamut | 95 | 407 | 575 | 70 | 59.23 (+8.4) | no |\n| Apple Log 2 | Apple Wide Gamut | 154 | 500 | 697 | 83 | 12 (+6.1) | no |\n| Fujifilm F-Log2 C | F-Gamut C | 95 | 400 | 570 | 71 | 58.25 (+8.3) | no |\n\nLogC3 values are for EI800; grey (400) and black (95) are identical at every EI.\n\n## 2. Formulas (x = scene-\n... [truncated 22572 chars]"
+      ],
+      "summary": "Read specification / curve definitions"
+    },
+    {
+      "step": 7,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; python3 -c \"\nfrom PIL import Image; import numpy as np\nfor f in ['frame_p25','frame_p50','frame_p75']:\n    a=np.asarray(Image.open(f+'.webp').convert('RGB')).astype(int)\n    for c in range(3):\n        h=np.bincount(a[...,c].ravel(),minlength=256); print(f,c,[(i,h[i]) for i in range(200,216) if h[i]])\n    m=a.min(2); h=np.bincount(m.ravel(),minlength=256); print(' minch',[(i,h[i]) for i in range(195,216) if h[i]])\n    h=np.bincount(a.max(2).ravel(),minlength=256); print(' low',[(i,h[i]) for i in range(30,70) if h[i]])\n\""
+          }
+        }
+      ],
+      "observations": [
+        "frame_p25 0 [(200, np.int64(4566)), (201, np.int64(3383)), (202, np.int64(2243)), (203, np.int64(1292)), (204, np.int64(972)), (205, np.int64(760)), (206, np.int64(677)), (207, np.int64(861)), (208, np.int64(959)), (209, np.int64(403)), (210, np.int64(82)), (211, np.int64(23)), (212, np.int64(4)), (213, np.int64(2))]\nframe_p25 1 [(200, np.int64(1923)), (201, np.int64(1193)), (202, np.int64(1030)), (203, np.int64(856)), (204, np.int64(684)), (205, np.int64(670)), (206, np.int64(649)), (207, np.int64(682)), (208, np.int64(764)), (209, np.int64(113)), (210, np.int64(11)), (211, np.int64(1)), (213, np.int64(1))]\nframe_p25 2 [(200, np.int64(773)), (201, np.int64(981)), (202, np.int64(3177)), (203, np.int64(1229)), (204, np.int64(814)), (205, np.int64(660)), (206, np.int64(369)), (207, np.int64(535)), (208, np.int64(207)), (209, np.int64(42)), (210, np.int64(7)), (211, np.int64(2)), (212, np.int64(1))]\n minch [(195, np.int64(1879)), (196, np.int64(1578)), (197, np.int64(1273)), (198, np.int64(954)), (199, np.int64(723)), (200, np.int64(597)), (201, np.int64(695)), (202, np.int64(679)), (203, np.int64(699)), (204, np.int64(600)), (205, np.int64(467)), (206, np.int64(317)), (207, np.int64(573)), (208, np.int64(194)), (209, np.int64(14)), (210, np.int64(2))]\n low [(49, np.int64(1)), (50, np.int64(4)), (51, np.int64(8)), (52, np.int64(19)), (53, np.int64(28)), (54, np.int64(47)), (55, np.int64(74)), (56, np.int64(100)), (57, np.int64(132)), (58, np.int64(201)), (59, np.int64(288)), (60, np.int64(376)), (61, np.int64(565)), (62, np.int64(799)), (63, np.int64(1084)), (64, np.int64(1460)), (65, np.int64(1992)), (66, np.int64(2670)), (67, np.int64(3293)), (68, np.int64(3837)), (69, np.int64(3950))]\nframe_p50 0 [(200, np.int64(4430)), (201, np.int64(3228)), (202, np.int64(2536)), (203, np.int64(1674)), (204, np.int64(1649)), (205, np.int64(1099)), (206, np.int64(749)), (207, np.int64(934)), (208, np.int64(2886)), (209, np.int64(480)), (210, np.int64(84)), (211, np.int64(15)), (212\n... [truncated 8238 chars]"
+      ],
+      "summary": "Run Python: pixel stats / histogram"
+    },
+    {
+      "step": 8,
+      "source": "agent",
+      "kind": "decode",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; logtool decode-all frame_p50.webp -d /tmp/prev50/ 2>&1 | tail -40"
+          }
+        }
+      ],
+      "observations": [
+        "id                 luma_p1    median  luma_p99  neg_native   neg_709    >1.0\narri_logc3          0.0492    0.8573    6.9609      0.0000    0.0006  0.4798\narri_logc4          0.1526    3.9005   42.6715      0.0000    0.0003  0.8252\nsony_slog3          0.0412    0.6796    5.1425      0.0000    0.0003  0.3985\ndji_dlog            0.0466    0.7569    5.6897      0.0000    0.0010  0.4357\ndji_dlogm           0.0694    0.4394    1.4600      0.0000    0.0000  0.1794\nred_log3g10         0.0810    1.8867   18.9058      0.0000    0.1403  0.6893\ncanon_clog2         0.0430    0.8345    7.1164      0.0000    0.0386  0.4780\ncanon_clog3         0.0867    0.8434    3.6176      0.0000    0.0008  0.4567\nbmd_film_gen5       0.0419    1.3073   17.1794      0.0000    0.0276  0.5984\napple_log           0.0214    0.3060    1.8928      0.0000    0.0000  0.1905\napple_log2          0.0214    0.3126    1.9614      0.0000    0.0001  0.1962\nfuji_flog2          0.0472    0.8501    6.8951      0.0000    0.0000  0.4812\nfuji_flog2c         0.0472    0.8639    7.0715      0.0000    0.0001  0.4910\nnikon_nlog          0.0652    0.6912    3.1334      0.0000    0.0000  0.3682\nkine_log3           0.0502    0.7855    5.5361      0.0000    0.0493  0.4491\n\nRec.709 previews -> /tmp/prev50/<id>.png (scene-linear 0.18 = mid grey; no exposure change, no tone mapping)\n\n[stdout]\nid                 luma_p1    median  luma_p99  neg_native   neg_709    >1.0\narri_logc3          0.0492    0.8573    6.9609      0.0000    0.0006  0.4798\narri_logc4          0.1526    3.9005   42.6715      0.0000    0.0003  0.8252\nsony_slog3          0.0412    0.6796    5.1425      0.0000    0.0003  0.3985\ndji_dlog            0.0466    0.7569    5.6897      0.0000    0.0010  0.4357\ndji_dlogm           0.0694    0.4394    1.4600      0.0000    0.0000  0.1794\nred_log3g10         0.0810    1.8867   18.9058      0.0000    0.1403  0.6893\ncanon_clog2         0.0430    0.8345    7.1164      0.0000    0.0386  0.4780\ncanon_clog3         0.0867    0.\n... [truncated 732 chars]"
+      ],
+      "summary": "Decode candidate curves to display previews"
+    },
+    {
+      "step": 9,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; python3 -c \"\nfrom PIL import Image; import numpy as np\na=np.asarray(Image.open('frame_p50.webp').convert('RGB')).astype(float)*1023/255\nL=a.mean(2)\n# pavement region lower half\nreg=L[700:1080, :]\nprint(np.percentile(reg,[2,5,10,20,30,50,70,80,90,95,98]))\nh,_=np.histogram(reg,bins=60,range=(300,800)); \nfor i,v in enumerate(h): print(int(300+i*500/60), v)\n\""
+          }
+        }
+      ],
+      "observations": [
+        "[363.73333333 419.89803922 510.83137255 558.97254902 583.04313725\n 623.16078431 690.02352941 711.41960784 728.80392157 738.16470588\n 747.5254902 ]\n300 763\n308 1126\n316 1859\n325 1763\n333 1667\n341 1917\n350 2194\n358 2864\n366 2615\n375 2798\n383 2846\n391 3581\n400 3509\n408 3985\n416 4190\n425 4266\n433 3464\n441 3333\n450 2993\n458 2819\n466 3327\n475 2972\n483 3003\n491 3076\n500 3836\n508 4608\n516 6359\n525 8794\n533 14690\n541 16672\n550 19820\n558 23095\n566 25141\n575 31562\n583 30775\n591 32771\n600 30129\n608 30992\n616 22510\n625 20058\n633 17784\n641 18415\n650 15259\n658 15538\n666 16802\n675 18046\n683 24737\n691 24951\n700 29075\n708 32391\n716 38386\n725 32444\n733 26549\n741 17212\n750 8850\n758 2145\n766 548\n775 147\n783 91\n791 25\n\n[stdout]\n[363.73333333 419.89803922 510.83137255 558.97254902 583.04313725\n 623.16078431 690.02352941 711.41960784 728.80392157 738.16470588\n 747.5254902 ]\n300 763\n308 1126\n316 1859\n325 1763\n333 1667\n341 1917\n350 2194\n358 2864\n366 2615\n375 2798\n383 2846\n391 3581\n400 3509\n408 3985\n416 4190\n425 4266\n433 3464\n441 3333\n450 2993\n458 2819\n466 3327\n475 2972\n483 3003\n491 3076\n500 3836\n508 4608\n516 6359\n525 8794\n533 14690\n541 16672\n550 19820\n558 23095\n566 25141\n575 31562\n583 30775\n591 32771\n600 30129\n608 30992\n616 22510\n625 20058\n633 17784\n641 18415\n650 15259\n658 15538\n666 16802\n675 18046\n683 24737\n691 24951\n700 29075\n708 32391\n716 38386\n725 32444\n733 26549\n741 17212\n750 8850\n758 2145\n766 548\n775 147\n783 91\n791 25\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Run Python: pixel stats / histogram"
+    },
+    {
+      "step": 10,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; python3 -c \"\nfrom PIL import Image; import numpy as np\na=np.asarray(Image.open('frame_p50.webp').convert('RGB')).astype(float)*1023/255\nL=a.mean(2)\nreg=a[700:1080]; Lr=L[700:1080]\nfor lo,hi in [(570,610),(700,730),(330,380)]:\n    m=(Lr>lo)&(Lr<hi); print(lo,hi,reg[m].mean(0))\n# clipped sky\nm=L>820; print('sky',a[m].mean(0), m.sum())\n\""
+          }
+        }
+      ],
+      "observations": [
+        "570 610 [594.2141756  589.79309836 588.66141343]\n700 730 [732.26905475 714.85594383 698.5520117 ]\n330 380 [363.25021769 358.32869847 350.94239926]\nsky [833.1665663  831.00208318 826.26743287] 4806\n\n[stdout]\n570 610 [594.2141756  589.79309836 588.66141343]\n700 730 [732.26905475 714.85594383 698.5520117 ]\n330 380 [363.25021769 358.32869847 350.94239926]\nsky [833.1665663  831.00208318 826.26743287] 4806\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Run shell / Python (1 call)"
+    },
+    {
+      "step": 11,
+      "source": "agent",
+      "kind": "spec",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; sed -n 1,60p /opt/logtool/logcurves/curves.py | head -80; grep -n \"^def \" /opt/logtool/logcurves/curves.py"
+          }
+        }
+      ],
+      "observations": [
+        "\"\"\"Log transfer functions, native gamuts, expected code values and the\nwhitepaper digest of CameraLogBench.\n\nConventions (shared by every function in this module)\n------------------------------------------------------\n* ``linear`` is relative scene-linear exposure: 0.18 = 18 % grey card,\n  0.90 = 90 % white card, values > 1 are specular / bright highlights.\n  (Canon's \"scene linear\" uses 0.20 for grey; we always take *reflectance*\n  as input and apply Canon's 1/0.9 factor internally.)\n* ``code`` is the normalised full-range code value in [0, 1]:\n  10-bit code value = ``code * 1023``.  Every whitepaper below states its\n  curve in this form (S-Log3, LogC3, D-Log, V-Log, F-Log2, N-Log, Canon \"Full %\",\n  Apple Log, LogC4 \"10-bit Full\", Log3G10, BMD Film Gen 5 normalised value).\n  Some vendors *record* the same normalised value in video levels\n  (``64 + 876 * code``): Blackmagic documents this for camera ProRes (Film Gen 5\n  black = 145, grey = 400 \"10-bit video levels\").  Full-range 16-bit exports\n  of RED and DJI material sit at ``code * 1023``, so this module uses\n  ``code * 1023`` throughout and reports the alternative in\n  ``expected_code_values(...)[\"levels_note\"]``.\n* All gamuts use the D65 white point (0.3127, 0.3290); matrices are derived\n  from primaries + white and rounded to 6 decimals.\n\nCurves covered: every taxonomy curve with status ``v1_main`` / ``v1_second``\n(12 curves; extension curves are added with status ``v1_ext``).  Per-curve source URL, document version and confidence live in\n``CURVE_SPECS[curve_id]`` (fields ``source``, ``doc_version``, ``confidence``)\nand are summarised in the curve-function docstrings.  Confidence levels:\n\n* ``verified``            - constants and anchor values read in the official PDF.\n* ``verified_secondary``  - official anchor values confirmed; constants taken\n                             from a reputable transcription (primary PDF not\n                             machine-readable or behind a login).\n* ``unverified``        \n... [truncated 9316 chars]"
+      ],
+      "summary": "Read specification / curve definitions"
+    },
+    {
+      "step": 12,
+      "source": "agent",
+      "kind": "code",
+      "message": "Frames are clearly flat log (neutral pavement, soft highlight plateau ~834). Now testing gamut plausibility on saturated pixels.",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; cat > /tmp/g.py <<'EOF'\nimport sys; sys.path.insert(0,'/opt/logtool')\nfrom logcurves import curves as C\nfrom PIL import Image; import numpy as np\nims=[np.asarray(Image.open(f'/app/frame_p{p}.webp').convert('RGB')).astype(float)/255*1023/1023 for p in (25,50,75)]\na=np.concatenate([i.reshape(-1,3) for i in ims])\n# saturated: chroma in code\nch=a.max(1)-a.min(1)\nsel=a[ch>np.percentile(ch,99.5)]\nprint('n',len(sel),'mean code',sel.mean(0)*1023)\nimport colour\nlocus=colour.SPECTRAL_LOCUS_XY if hasattr(colour,'SPECTRAL_LOCUS_XY') else None\nfrom matplotlib.path import Path\ncmfs=colour.MSDS_CMFS['CIE 1931 2 Degree Standard Observer']\nxyz=cmfs.values; lxy=xyz[:,:2]/xyz.sum(1,keepdims=True)\nP=Path(lxy)\nfor cid in ['arri_logc3','arri_logc4','sony_slog3','dji_dlog','dji_dlogm','red_log3g10','canon_clog2','canon_clog3','bmd_film_gen5','apple_log','apple_log2','fuji_flog2','fuji_flog2c','nikon_nlog','kine_log3']:\n    lin=C.decode(cid,sel)\n    g=C.curve_gamut(cid)\n    M=C.gamut_to_xyz(g) if g else C.gamut_to_xyz('rec709')\n    X=lin@M.T\n    s=X.sum(1); ok=s>1e-6\n    xy=X[ok,:2]/s[ok,None]\n    out=~P.contains_points(xy)\n    pur=C.relative_purity(xy)\n    neg709=(X@np.linalg.inv(C.gamut_to_xyz('rec709')).T<0).any(1).mean() if True else 0\n    print(f'{cid:15s} {g}  outlocus {out.mean():.3f}  purity med {np.median(pur):.2f} p95 {np.percentile(pur,95):.2f}  xy mean {xy.mean(0)}')\nEOF\npython3 /tmp/g.py"
+          }
+        }
+      ],
+      "observations": [
+        "n 30468 mean code [665.83417356 653.51697094 496.48840519]\narri_logc3      arri_awg3  outlocus 0.000  purity med 0.75 p95 0.81  xy mean [ 0.41664684  0.49315208]\narri_logc4      arri_awg4  outlocus 0.000  purity med 0.74 p95 0.80  xy mean [ 0.42765443  0.47938116]\nsony_slog3      sony_sgamut3cine  outlocus 0.000  purity med 0.73 p95 0.80  xy mean [ 0.41662541  0.48741551]\ndji_dlog        dji_dgamut  outlocus 0.000  purity med 0.77 p95 0.84  xy mean [ 0.42109524  0.49470871]\ndji_dlogm       rec2020  outlocus 0.000  purity med 0.44 p95 0.50  xy mean [ 0.38065898  0.41874323]\nred_log3g10     red_rwg  outlocus 0.982  purity med 1.20 p95 1.32  xy mean [ 0.47804618  0.59047021]\ncanon_clog2     canon_cinemagamut  outlocus 0.102  purity med 0.94 p95 1.03  xy mean [ 0.44550789  0.53022567]\ncanon_clog3     canon_cinemagamut  outlocus 0.002  purity med 0.72 p95 0.84  xy mean [ 0.4141725   0.48834042]\nbmd_film_gen5   bmd_wg_gen5  outlocus 0.014  purity med 0.89 p95 0.96  xy mean [ 0.43656796  0.52473635]\napple_log       rec2020  outlocus 0.000  purity med 0.59 p95 0.66  xy mean [ 0.40642517  0.44864566]\napple_log2      apple_wide_gamut  outlocus 0.000  purity med 0.69 p95 0.76  xy mean [ 0.41670843  0.47353077]\nfuji_flog2      fuji_fgamut  outlocus 0.000  purity med 0.64 p95 0.70  xy mean [ 0.41550315  0.45817209]\nfuji_flog2c     fuji_fgamut_c  outlocus 0.000  purity med 0.69 p95 0.75  xy mean [ 0.41654565  0.4717059 ]\nnikon_nlog      rec2020  outlocus 0.000  purity med 0.51 p95 0.58  xy mean [ 0.39349694  0.43366402]\nkine_log3       kinefinity_kwg  outlocus 0.199  purity med 0.95 p95 1.05  xy mean [ 0.43497185  0.54542816]\n\n[stdout]\nn 30468 mean code [665.83417356 653.51697094 496.48840519]\narri_logc3      arri_awg3  outlocus 0.000  purity med 0.75 p95 0.81  xy mean [ 0.41664684  0.49315208]\narri_logc4      arri_awg4  outlocus 0.000  purity med 0.74 p95 0.80  xy mean [ 0.42765443  0.47938116]\nsony_slog3      sony_sgamut3cine  outlocus 0.000  purity med 0.73 p95 0.80  xy mean [\n... [truncated 1328 chars]"
+      ],
+      "summary": "Run Python: gamut / color check, pixel stats / histogram"
+    },
+    {
+      "step": 13,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; python3 -c \"\nimport sys; sys.path.insert(0,'/opt/logtool')\nfrom logcurves import curves as C\nimport numpy as np\ncv=np.array([210,240,360,590,715,834])/1023\nfor cid in ['arri_logc3','sony_slog3','dji_dlog','dji_dlogm','canon_clog3','apple_log','fuji_flog2','nikon_nlog','kine_log3','arri_logc4','bmd_film_gen5']:\n    l=C.decode(cid,cv); print(f'{cid:14s}', ' '.join(f'{np.log2(max(v,1e-5)/0.18):+.2f}' for v in l))\n\""
+          }
+        }
+      ],
+      "observations": [
+        "arri_logc3     -2.90 -2.37 -0.56 +2.56 +4.21 +5.77\nsony_slog3     -3.18 -2.64 -0.82 +2.22 +3.82 +5.34\ndji_dlog       -2.99 -2.45 -0.65 +2.37 +3.96 +5.47\ndji_dlogm      -2.17 -1.76 -0.45 +1.50 +2.46 +3.35\ncanon_clog3    -2.14 -1.55 +0.10 +2.44 +3.59 +4.66\napple_log      -4.25 -3.62 -1.76 +1.07 +2.53 +3.89\nfuji_flog2     -3.04 -2.47 -0.57 +2.59 +4.26 +5.83\nnikon_nlog     -2.78 -2.07 -0.15 +2.20 +3.40 +4.54\nkine_log3      -2.89 -2.34 -0.55 +2.38 +3.91 +5.35\narri_logc4     -1.43 -0.82 +1.25 +4.81 +6.70 +8.50\nbmd_film_gen5  -3.29 -2.69 -0.54 +3.24 +5.28 +7.21\n\n[stdout]\narri_logc3     -2.90 -2.37 -0.56 +2.56 +4.21 +5.77\nsony_slog3     -3.18 -2.64 -0.82 +2.22 +3.82 +5.34\ndji_dlog       -2.99 -2.45 -0.65 +2.37 +3.96 +5.47\ndji_dlogm      -2.17 -1.76 -0.45 +1.50 +2.46 +3.35\ncanon_clog3    -2.14 -1.55 +0.10 +2.44 +3.59 +4.66\napple_log      -4.25 -3.62 -1.76 +1.07 +2.53 +3.89\nfuji_flog2     -3.04 -2.47 -0.57 +2.59 +4.26 +5.83\nnikon_nlog     -2.78 -2.07 -0.15 +2.20 +3.40 +4.54\nkine_log3      -2.89 -2.34 -0.55 +2.38 +3.91 +5.35\narri_logc4     -1.43 -0.82 +1.25 +4.81 +6.70 +8.50\nbmd_film_gen5  -3.29 -2.69 -0.54 +3.24 +5.28 +7.21\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Run Python: pixel stats / histogram"
+    },
+    {
+      "step": 14,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; python3 -c \"\nfrom PIL import Image\nfor k in ['dji_dlog','apple_log','sony_slog3','dji_dlogm','fuji_flog2','arri_logc3']:\n    Image.open('/tmp/prev50/'+k+'.png').resize((640,360)).save('/tmp/s_'+k+'.png')\n\"; python3 -c \"\nfrom PIL import Image\nims=[Image.open('/tmp/s_'+k+'.png') for k in ['dji_dlog','apple_log','sony_slog3','dji_dlogm','fuji_flog2','arri_logc3']]\nW=Image.new('RGB',(1280,1080))\nfor i,im in enumerate(ims): W.paste(im,((i%2)*640,(i//2)*360))\nW.save('/tmp/grid.png')\""
+          }
+        }
+      ],
+      "observations": [
+        "(Bash completed with no output)\n\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Run Python: build contact sheet"
+    },
+    {
+      "step": 15,
+      "source": "agent",
+      "kind": "vision",
+      "tool_calls": [
+        {
+          "tool": "Read",
+          "args": {
+            "file_path": "/tmp/grid.png"
+          }
+        }
+      ],
+      "observations": [
+        "{\"type\": \"image\", \"source\": {\"type\": \"base64\", \"data\": \"[base64/binary stripped: 629828 chars]\", \"media_type\": \"image/jpeg\"}}\n\n[metadata] {\"type\": \"image\", \"file\": {\"base64\": \"[base64/binary stripped: 629828 chars]\", \"type\": \"image/jpeg\", \"originalSize\": 2539063, \"dimensions\": {\"originalWidth\": 1280, \"originalHeight\": 1080, \"displayWidth\": 1280, \"displayHeight\": 1080}}}"
+      ],
+      "summary": "Inspect image(s): grid.png"
+    },
+    {
+      "step": 16,
+      "source": "agent",
+      "kind": "code",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; cat >> /tmp/g.py <<'EOF'\nprint('---dominant wavelength of saturated pixels')\nfor cid in ['apple_log','apple_log2','dji_dlog','sony_slog3','fuji_flog2','fuji_flog2c','arri_logc3','dji_dlogm','nikon_nlog']:\n    lin=C.decode(cid,sel); M=C.gamut_to_xyz(C.curve_gamut(cid)); X=lin@M.T\n    xy=X[:,:2]/X.sum(1,keepdims=True)\n    m=xy.mean(0)\n    wl=colour.dominant_wavelength(m,[0.3127,0.3290])[0]\n    print(cid, m, wl)\n# reddish pixels\nEOF\npython3 /tmp/g.py 2>&1 | sed -n '/---/,$p'"
+          }
+        }
+      ],
+      "observations": [
+        "---dominant wavelength of saturated pixels\napple_log [ 0.40642517  0.44864566] 574.0\napple_log2 [ 0.41670843  0.47353077] 573.0\ndji_dlog [ 0.42109524  0.49470871] 571.0\nsony_slog3 [ 0.41662541  0.48741551] 571.0\nfuji_flog2 [ 0.41550315  0.45817209] 574.0\nfuji_flog2c [ 0.41654565  0.4717059 ] 573.0\narri_logc3 [ 0.41664684  0.49315208] 571.0\ndji_dlogm [ 0.38065898  0.41874323] 573.0\nnikon_nlog [ 0.39349694  0.43366402] 573.0\n\n[stdout]\n---dominant wavelength of saturated pixels\napple_log [ 0.40642517  0.44864566] 574.0\napple_log2 [ 0.41670843  0.47353077] 573.0\ndji_dlog [ 0.42109524  0.49470871] 571.0\nsony_slog3 [ 0.41662541  0.48741551] 571.0\nfuji_flog2 [ 0.41550315  0.45817209] 574.0\nfuji_flog2c [ 0.41654565  0.4717059 ] 573.0\narri_logc3 [ 0.41664684  0.49315208] 571.0\ndji_dlogm [ 0.38065898  0.41874323] 573.0\nnikon_nlog [ 0.39349694  0.43366402] 573.0\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Run Python: gamut / color check"
+    },
+    {
+      "step": 17,
+      "source": "agent",
+      "kind": "answer",
+      "tool_calls": [
+        {
+          "tool": "Bash",
+          "args": {
+            "command": "cd /app; cat > answer.json <<'EOF'\n{\"open_answer\": \"Camera-original log, most likely an iPhone shot in Apple Log (Rec.2020 primaries). The frames are flat, with a raised floor and a soft clip near 834. Second guess: a 95-black-family log (D-Log / LogC3) that was heavily overexposed.\",\n \"evidence\": [\n  \"Clearly scene-referred log: very low contrast, 1st-99th percentile of luma is only ~268-796 (10-bit) in a sunny scene with hard shadows, and no code value reaches display black or white\",\n  \"Darkest pixels ~172-200 and deep hedge shadows ~210-240, well above 95 and consistent with a raised floor (Apple Log black 154). Nothing sits near 64 or 0, so it is not display-referred\",\n  \"Hard highlight plateau in clipped sky/sun at R/G/B ~ 833/831/826 (8-bit 207-208), with almost nothing above ~840. A 95-family curve would put this at +5.3 to +5.8 stops over grey; Apple Log puts it at +3.9 stops, which is a typical phone-sensor clip\",\n  \"Neutral pavement: sunlit ~ R732 G715 B699, shaded ~ 594/590/589, so white balance is neutral in code values. With Apple Log the sunlit pavement decodes to ~+2.5 stops and the shade to ~+1 stop over 18% grey, which looks like plausible auto-exposure. Any 95-family curve (S-Log3/D-Log/LogC3/F-Log2) needs a ~4-stop overexposure\",\n  \"Unmodified decoded previews: the Apple Log decode looks naturally exposed. The S-Log3/D-Log/LogC3/F-Log2 decodes are blown out by about 2 stops. LogC4/BMD/Log3G10 would imply absurd overexposure (+6.7, +5.3 and ~+6 stops on sunlit pavement)\",\n  \"Gamut check on the most saturated pixels (sunlit yellow-green ginkgo, dominant wavelength ~573 nm). RWG puts 98% of them outside the spectral locus, KineWG ~20% and Cinema Gamut ~10%, which rules those out. Rec.2020 gives a plausible purity of ~0.59; AWG3/S-Gamut3.Cine/D-Gamut give ~0.75\",\n  \"D-Log M (community fit) would compress the scene to only ~4.7 stops from deep shadow to sunlit pavement and the sun/shade ratio to ~1 stop, which is too low for the crisp sun shadows seen here\"\n ],\n \"top2\": [\"J\", \"K\"],\n \"choice\": \"J\"}\nEOF\npython3 -m json.tool answer.json >/dev/null && echo ok"
+          }
+        }
+      ],
+      "observations": [
+        "ok\n\n[stdout]\nok\n[metadata] {\"noOutputExpected\": false}"
+      ],
+      "summary": "Write final answer.json"
+    },
+    {
+      "step": 18,
+      "source": "agent",
+      "kind": "note",
+      "message": "My best answer is **J, Apple Log / Rec.2020**, with **K, Apple Log 2 / Apple Wide Gamut** as second. The answer is saved in `/app/answer.json` and the file parses as valid JSON.\n\nThe confidence is moderate. The footage is clearly log, but the exact curve rests mostly on where the highlights clip and how exposed the scene looks, not on a grey card or a true black.\n\n**What the frames show (10-bit code values):**\n- **It is log, not a display-referred grade (so not option P).** All three frames are very flat: luma runs only from about 268 to 796 (1st to 99th percentile), in a sunny scene with hard shadows. The darkest pixels sit around 172–200, never near 0 or 64.\n- **Highlights clip at about 834.** The clipped sky and sun areas sit at R/G/B 833/831/826. With Apple Log, that clip is about 3.9 stops above mid-grey, which is a typical phone sensor. With the common log curves whose black sits at 95, it would be 5.3–5.8 stops above grey.\n- **Exposure.** The pavement is neutral: sunlit about 732/715/699, shaded about 594/590/589. Decoded as Apple Log, the sunlit pavement lands about 2.5 stops over grey and the decoded preview looks normally exposed. S-Log3, D-Log, LogC3 and F-Log2 would each need the camera to be about 4 stops overexposed. LogC4, Blackmagic and RED would imply 5–7 stops of overexposure, which is implausible.\n- **Colour gamut.** On the most saturated pixels (sunlit yellow-green leaves), the RED, Kinefinity and Canon Cinema gamuts push 98%, 20% and 10% of them outside the range of physically real colours. That rules those three out.\n- **D-Log M looks unlikely.** It would squeeze the scene to only about 4.7 stops from deep shadow to sunlit pavement. That is too little for the crisp sun shadows in the frame.\n\n**Main uncertainties:**\n- **J versus K.** Apple Log and Apple Log 2 use the same curve and differ only in gamut, and my gamut test could not separate them. I put J first because more footage exists in the older format.\n- **A different log curve, heavily overexposed.** A curve with black at 95 can't be fully excluded. ARRI LogC3 at EI 160 clips at 831, which matches the plateau almost exactly. D-Log at EI 320 clips at 842. Either would need an unusually large overexposure, which is why I ranked them lower.",
+      "summary": "Reasoning / summary note"
+    }
+  ]
+}
